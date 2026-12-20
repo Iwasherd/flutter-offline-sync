@@ -1,0 +1,22 @@
+# Dart / Flutter
+.dart_tool/
+.packages
+build/
+pubspec.lock
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+.idea/
+
+# Example app
+example/pubspec.lock
+example/.dart_tool/
+example/build/
+example/android/.gradle/
+example/android/local.properties
+example/android/app/debug
+example/android/app/profile
+example/android/app/release
+example/ios/Pods/
+example/ios/Flutter/ephemeral/
+example/ios/Flutter/flutter_export_environment.sh
