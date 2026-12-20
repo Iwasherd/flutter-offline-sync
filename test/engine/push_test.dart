@@ -143,7 +143,7 @@ void main() {
       final before = h.server.received.length;
       await h.engine.sync();
       expect(h.server.received, hasLength(before));
-      expect(events.map((e) => e.kind), contains('retry_limit'));
+      expect(events.map((e) => e.kind), contains(SyncEventKind.retryLimit));
     });
 
     test('a manual retry gives a parked write a fresh budget', () async {
@@ -364,7 +364,7 @@ void main() {
     await h.notes.create('a', {'secret': 'do not log'});
     await h.engine.sync();
     expect(events.map((e) => e.toString()).join(), isNot(contains('secret')));
-    expect(events.first.kind, 'retry_scheduled');
+    expect(events.first.kind, SyncEventKind.retryScheduled);
     expect(events.first.code, 'HTTP_503');
   });
 }

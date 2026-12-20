@@ -30,7 +30,9 @@ enum SyncTrigger {
 /// * wake-up timer: the engine reports when the earliest backoff expires. The
 ///   timer is what actually retries a failed write while the app sits idle;
 /// * offline probe: when the transport says offline although the OS says
-///   online (a captive portal), probe again on a growing delay.
+///   online (a captive portal), probe again on a growing delay;
+/// * failed run: an exception from the engine is reported to [observer] and
+///   the run is retried on a growing delay, never left to die silently.
 ///
 /// All requests go through [Syncable.sync], which coalesces concurrent calls,
 /// so the coordinator never needs its own locking.
@@ -43,11 +45,19 @@ class SyncCoordinator {
     this.localChangeDebounce = const Duration(milliseconds: 400),
     this.resumeThrottle = const Duration(seconds: 30),
     Backoff? offlineProbe,
+    Backoff? failureRetry,
+    this.observer,
     Clock clock = systemClock,
     void Function(SyncTrigger trigger, SyncReport report)? onRun,
   }) : _engine = engine,
        _clock = clock,
        _onRun = onRun,
+       _failureRetry =
+           failureRetry ??
+           Backoff(
+             initial: const Duration(seconds: 5),
+             max: const Duration(minutes: 5),
+           ),
        _probe =
            offlineProbe ??
            Backoff(
@@ -62,6 +72,10 @@ class SyncCoordinator {
   final Duration localChangeDebounce;
   final Duration resumeThrottle;
   final Backoff _probe;
+  final Backoff _failureRetry;
+
+  /// Told about a run that threw ([SyncEventKind.runFailed]).
+  final SyncObserver? observer;
   final Clock _clock;
   final void Function(SyncTrigger, SyncReport)? _onRun;
 
@@ -72,6 +86,7 @@ class SyncCoordinator {
   bool _started = false;
   bool _authBlocked = false;
   int _probeAttempts = 0;
+  int _failedRuns = 0;
   DateTime? _lastRunAt;
 
   bool get isOnline => _online;
@@ -139,7 +154,21 @@ class SyncCoordinator {
 
   Future<SyncReport> _run(SyncTrigger trigger) async {
     _wake?.cancel();
-    final report = await _engine.sync();
+    SyncReport report;
+    try {
+      report = await _engine.sync();
+      _failedRuns = 0;
+    } on Object catch (error) {
+      // Runs are started with `unawaited`, so a throw here would be an
+      // uncaught async error and, worse, nothing would ever run again until
+      // some other trigger happened to fire. Report it and retry on a
+      // growing delay instead.
+      _failedRuns++;
+      observer?.call(
+        SyncEvent(SyncEventKind.runFailed, code: error.runtimeType.toString()),
+      );
+      report = const SyncReport(outcome: SyncOutcome.failed);
+    }
     _lastRunAt = _clock();
     _onRun?.call(trigger, report);
     _schedule(report);
@@ -151,6 +180,9 @@ class SyncCoordinator {
     switch (report.outcome) {
       case SyncOutcome.authRequired:
         _authBlocked = true;
+        return;
+      case SyncOutcome.failed:
+        _arm(_failureRetry.delayFor(_failedRuns));
         return;
       case SyncOutcome.offline:
         // The OS says online but the server is unreachable: probe, slowly.

@@ -26,7 +26,8 @@ String entityChainKey(EntityRef entity) => entity.toString();
 /// * **Coalescing.** A new write is folded into the queue's tail for the same
 ///   entity while that tail is [Mutation.isUntouched] (never sent). Once a
 ///   delivery started, the content is frozen, because the server may already
-///   have seen it under its idempotency key.
+///   have seen it under its idempotency key. [beginAttempt] is the one place
+///   that freezes it, and it hands back the row it froze.
 class OutboxStore {
   OutboxStore(this._db, {Clock clock = systemClock, Uuid uuid = const Uuid()})
     : _clock = clock,
@@ -186,14 +187,31 @@ class OutboxStore {
     return earliest;
   }
 
-  /// Records that delivery starts. Counted before the request leaves, so a
-  /// crash mid-request still counts and the content is frozen from here on.
-  Future<void> beginAttempt(int id) async {
-    await _db.customUpdate(
-      'UPDATE outbox SET attempts = attempts + 1 WHERE id = ?',
-      variables: [Variable.withInt(id)],
-      updates: {_db.outbox},
-    );
+  /// Records that delivery starts and returns the row as it is *now*.
+  ///
+  /// Counted before the request leaves, so a crash mid-request still counts
+  /// and the content is frozen from here on. Reading and counting is one
+  /// transaction, and that is what makes the freeze safe: [enqueue] folds a
+  /// new edit into a row only while its attempts are zero, so a snapshot
+  /// taken earlier may be stale. The caller must send the returned row, never
+  /// the snapshot it picked the write from.
+  ///
+  /// Returns null when the write is gone (a later delete cancelled a queued
+  /// create) or is no longer pending (parked meanwhile); nothing is sent then.
+  Future<Mutation?> beginAttempt(int id) {
+    return _db.transaction(() async {
+      final row = await (_db.select(
+        _db.outbox,
+      )..where((t) => t.id.equals(id))).getSingleOrNull();
+      if (row == null || row.state != MutationState.pending) return null;
+      final updated =
+          await (_db.update(
+            _db.outbox,
+          )..where((t) => t.id.equals(id))).writeReturning(
+            OutboxCompanion(attempts: Value(row.attempts + 1)),
+          );
+      return _toMutation(updated.single);
+    });
   }
 
   /// Takes back an attempt that never reached the server (offline, signed
@@ -204,6 +222,20 @@ class OutboxStore {
       variables: [Variable.withInt(id)],
       updates: {_db.outbox},
     );
+  }
+
+  /// The server asked to retry later: gives the attempt back (the write did
+  /// not fail), counts the deferral instead and waits until [at].
+  Future<void> deferAttempt(int id, DateTime at, String code) {
+    return _db.transaction(() async {
+      await _db.customUpdate(
+        'UPDATE outbox SET attempts = MAX(attempts - 1, 0), '
+        'deferrals = deferrals + 1 WHERE id = ?',
+        variables: [Variable.withInt(id)],
+        updates: {_db.outbox},
+      );
+      await scheduleRetry(id, at, code);
+    });
   }
 
   Future<void> complete(int id) async {
@@ -236,6 +268,7 @@ class OutboxStore {
       const OutboxCompanion(
         state: Value(MutationState.pending),
         attempts: Value(0),
+        deferrals: Value(0),
         failureCode: Value(null),
         nextAttemptAt: Value(null),
         conflictSnapshot: Value(null),
@@ -258,6 +291,7 @@ class OutboxStore {
         baseVersion: Value(baseVersion),
         idempotencyKey: Value(_uuid.v4()),
         attempts: const Value(0),
+        deferrals: const Value(0),
         state: const Value(MutationState.pending),
         failureCode: const Value(null),
         nextAttemptAt: const Value(null),
@@ -299,6 +333,7 @@ class OutboxStore {
     idempotencyKey: row.idempotencyKey,
     baseVersion: row.baseVersion,
     attempts: row.attempts,
+    deferrals: row.deferrals,
     state: row.state,
     failureCode: row.failureCode,
     nextAttemptAt: row.nextAttemptAt,

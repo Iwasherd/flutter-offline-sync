@@ -147,6 +147,18 @@ class $OutboxTable extends Outbox with TableInfo<$OutboxTable, OutboxRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _deferralsMeta = const VerificationMeta(
+    'deferrals',
+  );
+  @override
+  late final GeneratedColumn<int> deferrals = GeneratedColumn<int>(
+    'deferrals',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -162,6 +174,7 @@ class $OutboxTable extends Outbox with TableInfo<$OutboxTable, OutboxRow> {
     nextAttemptAt,
     failureCode,
     conflictSnapshot,
+    deferrals,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -244,6 +257,12 @@ class $OutboxTable extends Outbox with TableInfo<$OutboxTable, OutboxRow> {
         ),
       );
     }
+    if (data.containsKey('deferrals')) {
+      context.handle(
+        _deferralsMeta,
+        deferrals.isAcceptableOrUnknown(data['deferrals']!, _deferralsMeta),
+      );
+    }
     return context;
   }
 
@@ -313,6 +332,10 @@ class $OutboxTable extends Outbox with TableInfo<$OutboxTable, OutboxRow> {
         DriftSqlType.string,
         data['${effectivePrefix}conflict_snapshot'],
       ),
+      deferrals: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}deferrals'],
+      )!,
     );
   }
 
@@ -361,6 +384,11 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
 
   /// JSON of the server's copy at the time of an unresolved conflict.
   final String? conflictSnapshot;
+
+  /// How often the server answered "retry later". Counted apart from
+  /// [attempts] (those answers do not charge the retry budget), so a server
+  /// that never stops saying it can still not keep a write polling forever.
+  final int deferrals;
   const OutboxRow({
     required this.id,
     required this.collection,
@@ -375,6 +403,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
     this.nextAttemptAt,
     this.failureCode,
     this.conflictSnapshot,
+    required this.deferrals,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -414,6 +443,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
     if (!nullToAbsent || conflictSnapshot != null) {
       map['conflict_snapshot'] = Variable<String>(conflictSnapshot);
     }
+    map['deferrals'] = Variable<int>(deferrals);
     return map;
   }
 
@@ -440,6 +470,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
       conflictSnapshot: conflictSnapshot == null && nullToAbsent
           ? const Value.absent()
           : Value(conflictSnapshot),
+      deferrals: Value(deferrals),
     );
   }
 
@@ -466,6 +497,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
       nextAttemptAt: serializer.fromJson<DateTime?>(json['nextAttemptAt']),
       failureCode: serializer.fromJson<String?>(json['failureCode']),
       conflictSnapshot: serializer.fromJson<String?>(json['conflictSnapshot']),
+      deferrals: serializer.fromJson<int>(json['deferrals']),
     );
   }
   @override
@@ -489,6 +521,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
       'nextAttemptAt': serializer.toJson<DateTime?>(nextAttemptAt),
       'failureCode': serializer.toJson<String?>(failureCode),
       'conflictSnapshot': serializer.toJson<String?>(conflictSnapshot),
+      'deferrals': serializer.toJson<int>(deferrals),
     };
   }
 
@@ -506,6 +539,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
     Value<DateTime?> nextAttemptAt = const Value.absent(),
     Value<String?> failureCode = const Value.absent(),
     Value<String?> conflictSnapshot = const Value.absent(),
+    int? deferrals,
   }) => OutboxRow(
     id: id ?? this.id,
     collection: collection ?? this.collection,
@@ -524,6 +558,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
     conflictSnapshot: conflictSnapshot.present
         ? conflictSnapshot.value
         : this.conflictSnapshot,
+    deferrals: deferrals ?? this.deferrals,
   );
   OutboxRow copyWithCompanion(OutboxCompanion data) {
     return OutboxRow(
@@ -552,6 +587,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
       conflictSnapshot: data.conflictSnapshot.present
           ? data.conflictSnapshot.value
           : this.conflictSnapshot,
+      deferrals: data.deferrals.present ? data.deferrals.value : this.deferrals,
     );
   }
 
@@ -570,7 +606,8 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
           ..write('baseVersion: $baseVersion, ')
           ..write('nextAttemptAt: $nextAttemptAt, ')
           ..write('failureCode: $failureCode, ')
-          ..write('conflictSnapshot: $conflictSnapshot')
+          ..write('conflictSnapshot: $conflictSnapshot, ')
+          ..write('deferrals: $deferrals')
           ..write(')'))
         .toString();
   }
@@ -590,6 +627,7 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
     nextAttemptAt,
     failureCode,
     conflictSnapshot,
+    deferrals,
   );
   @override
   bool operator ==(Object other) =>
@@ -607,7 +645,8 @@ class OutboxRow extends DataClass implements Insertable<OutboxRow> {
           other.baseVersion == this.baseVersion &&
           other.nextAttemptAt == this.nextAttemptAt &&
           other.failureCode == this.failureCode &&
-          other.conflictSnapshot == this.conflictSnapshot);
+          other.conflictSnapshot == this.conflictSnapshot &&
+          other.deferrals == this.deferrals);
 }
 
 class OutboxCompanion extends UpdateCompanion<OutboxRow> {
@@ -624,6 +663,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
   final Value<DateTime?> nextAttemptAt;
   final Value<String?> failureCode;
   final Value<String?> conflictSnapshot;
+  final Value<int> deferrals;
   const OutboxCompanion({
     this.id = const Value.absent(),
     this.collection = const Value.absent(),
@@ -638,6 +678,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
     this.nextAttemptAt = const Value.absent(),
     this.failureCode = const Value.absent(),
     this.conflictSnapshot = const Value.absent(),
+    this.deferrals = const Value.absent(),
   });
   OutboxCompanion.insert({
     this.id = const Value.absent(),
@@ -653,6 +694,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
     this.nextAttemptAt = const Value.absent(),
     this.failureCode = const Value.absent(),
     this.conflictSnapshot = const Value.absent(),
+    this.deferrals = const Value.absent(),
   }) : collection = Value(collection),
        entityId = Value(entityId),
        operation = Value(operation),
@@ -673,6 +715,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
     Expression<int>? nextAttemptAt,
     Expression<String>? failureCode,
     Expression<String>? conflictSnapshot,
+    Expression<int>? deferrals,
   }) {
     return RawValuesInsertable({
       if (id != null) 'id': id,
@@ -688,6 +731,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
       if (nextAttemptAt != null) 'next_attempt_at': nextAttemptAt,
       if (failureCode != null) 'failure_code': failureCode,
       if (conflictSnapshot != null) 'conflict_snapshot': conflictSnapshot,
+      if (deferrals != null) 'deferrals': deferrals,
     });
   }
 
@@ -705,6 +749,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
     Value<DateTime?>? nextAttemptAt,
     Value<String?>? failureCode,
     Value<String?>? conflictSnapshot,
+    Value<int>? deferrals,
   }) {
     return OutboxCompanion(
       id: id ?? this.id,
@@ -720,6 +765,7 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
       nextAttemptAt: nextAttemptAt ?? this.nextAttemptAt,
       failureCode: failureCode ?? this.failureCode,
       conflictSnapshot: conflictSnapshot ?? this.conflictSnapshot,
+      deferrals: deferrals ?? this.deferrals,
     );
   }
 
@@ -773,6 +819,9 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
     if (conflictSnapshot.present) {
       map['conflict_snapshot'] = Variable<String>(conflictSnapshot.value);
     }
+    if (deferrals.present) {
+      map['deferrals'] = Variable<int>(deferrals.value);
+    }
     return map;
   }
 
@@ -791,7 +840,8 @@ class OutboxCompanion extends UpdateCompanion<OutboxRow> {
           ..write('baseVersion: $baseVersion, ')
           ..write('nextAttemptAt: $nextAttemptAt, ')
           ..write('failureCode: $failureCode, ')
-          ..write('conflictSnapshot: $conflictSnapshot')
+          ..write('conflictSnapshot: $conflictSnapshot, ')
+          ..write('deferrals: $deferrals')
           ..write(')'))
         .toString();
   }
@@ -1889,6 +1939,7 @@ typedef $$OutboxTableCreateCompanionBuilder =
       Value<DateTime?> nextAttemptAt,
       Value<String?> failureCode,
       Value<String?> conflictSnapshot,
+      Value<int> deferrals,
     });
 typedef $$OutboxTableUpdateCompanionBuilder =
     OutboxCompanion Function({
@@ -1905,6 +1956,7 @@ typedef $$OutboxTableUpdateCompanionBuilder =
       Value<DateTime?> nextAttemptAt,
       Value<String?> failureCode,
       Value<String?> conflictSnapshot,
+      Value<int> deferrals,
     });
 
 class $$OutboxTableFilterComposer
@@ -1984,6 +2036,11 @@ class $$OutboxTableFilterComposer
     column: $table.conflictSnapshot,
     builder: (column) => ColumnFilters(column),
   );
+
+  ColumnFilters<int> get deferrals => $composableBuilder(
+    column: $table.deferrals,
+    builder: (column) => ColumnFilters(column),
+  );
 }
 
 class $$OutboxTableOrderingComposer
@@ -2059,6 +2116,11 @@ class $$OutboxTableOrderingComposer
     column: $table.conflictSnapshot,
     builder: (column) => ColumnOrderings(column),
   );
+
+  ColumnOrderings<int> get deferrals => $composableBuilder(
+    column: $table.deferrals,
+    builder: (column) => ColumnOrderings(column),
+  );
 }
 
 class $$OutboxTableAnnotationComposer
@@ -2121,6 +2183,9 @@ class $$OutboxTableAnnotationComposer
     column: $table.conflictSnapshot,
     builder: (column) => column,
   );
+
+  GeneratedColumn<int> get deferrals =>
+      $composableBuilder(column: $table.deferrals, builder: (column) => column);
 }
 
 class $$OutboxTableTableManager
@@ -2164,6 +2229,7 @@ class $$OutboxTableTableManager
                 Value<DateTime?> nextAttemptAt = const Value.absent(),
                 Value<String?> failureCode = const Value.absent(),
                 Value<String?> conflictSnapshot = const Value.absent(),
+                Value<int> deferrals = const Value.absent(),
               }) => OutboxCompanion(
                 id: id,
                 collection: collection,
@@ -2178,6 +2244,7 @@ class $$OutboxTableTableManager
                 nextAttemptAt: nextAttemptAt,
                 failureCode: failureCode,
                 conflictSnapshot: conflictSnapshot,
+                deferrals: deferrals,
               ),
           createCompanionCallback:
               ({
@@ -2194,6 +2261,7 @@ class $$OutboxTableTableManager
                 Value<DateTime?> nextAttemptAt = const Value.absent(),
                 Value<String?> failureCode = const Value.absent(),
                 Value<String?> conflictSnapshot = const Value.absent(),
+                Value<int> deferrals = const Value.absent(),
               }) => OutboxCompanion.insert(
                 id: id,
                 collection: collection,
@@ -2208,6 +2276,7 @@ class $$OutboxTableTableManager
                 nextAttemptAt: nextAttemptAt,
                 failureCode: failureCode,
                 conflictSnapshot: conflictSnapshot,
+                deferrals: deferrals,
               ),
           withReferenceMapper: (p0) => p0
               .map((e) => (e.readTable(table), BaseReferences(db, table, e)))

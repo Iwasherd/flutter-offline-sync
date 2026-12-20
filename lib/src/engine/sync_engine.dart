@@ -61,6 +61,7 @@ class SyncEngine implements Syncable {
     this.chainKey = entityChainKey,
     this.maxConflictRetries = 3,
     this.leaseTtl = const Duration(seconds: 60),
+    this.requestTimeout = const Duration(seconds: 30),
     this.pageSize = 100,
     this.maxPagesPerRun = 1000,
     this.observer,
@@ -96,12 +97,25 @@ class SyncEngine implements Syncable {
   /// is parked, so two clients cannot ping-pong forever.
   final int maxConflictRetries;
   final Duration leaseTtl;
+
+  /// The longest one push or pull request may take. A request that hangs
+  /// (a half-open connection) would otherwise hold the lease until it
+  /// expires and starve every other write. A push that times out may have
+  /// reached the server, so it counts as an attempt and is retried under the
+  /// same idempotency key.
+  final Duration requestTimeout;
   final int pageSize;
   final int maxPagesPerRun;
   final SyncObserver? observer;
 
+  /// The stores are internal: the public surface is [sync], [retry],
+  /// [discard], [resolveConflict] and `OfflineStore`. Tests of this package
+  /// reach them directly.
+  @internal
   final OutboxStore outbox;
+  @internal
   final EntityStore entities;
+  @internal
   final CursorStore cursors;
   final LeaseStore _lease;
   final String _holder;
@@ -164,8 +178,14 @@ class SyncEngine implements Syncable {
   Future<SyncReport> _execute(_Request request) async {
     if (!await _allowed()) return const SyncReport.skipped();
     if (!await _lease.acquire(_holder, leaseTtl)) {
-      _emit('skipped', null, 'LEASE_HELD');
-      return const SyncReport.skipped();
+      _emit(SyncEventKind.skipped, null, 'LEASE_HELD');
+      // The holder may be a process that was killed: its lease frees itself
+      // at its expiry, so ask to be woken then instead of waiting for some
+      // other trigger.
+      return SyncReport(
+        outcome: SyncOutcome.skipped,
+        nextWakeAt: await _lease.expiresAt(),
+      );
     }
     _phase.value = SyncPhase.syncing;
     final run = _Run(_clock, request.budget);
@@ -222,14 +242,17 @@ class SyncEngine implements Syncable {
   }
 
   Future<_Stop?> _deliver(
-    Mutation m,
+    Mutation snapshot,
     _Run run,
     Set<int> attempted,
     Map<int, int> conflictRetries,
   ) async {
     // Counted before the request leaves: from here the content is frozen.
-    await outbox.beginAttempt(m.id);
-    final attempts = m.attempts + 1;
+    // [snapshot] may be stale (an edit can have been folded into this write
+    // since the queue was read), so the request is built from the fresh row.
+    final m = await outbox.beginAttempt(snapshot.id);
+    if (m == null) return null;
+    final attempts = m.attempts;
     final cached = await entities.get(m.entity, includeDeleted: true);
     final request = PushRequest(
       collection: m.collection,
@@ -243,7 +266,7 @@ class SyncEngine implements Syncable {
     );
     final PushResult result;
     try {
-      result = await remote.push(request);
+      result = await remote.push(request).timeout(requestTimeout);
     } on Object catch (error) {
       return _onPushError(m, attempts, error, run);
     }
@@ -259,19 +282,32 @@ class SyncEngine implements Syncable {
           );
         });
         run.pushed++;
-        _emit('delivered', m);
+        _emit(SyncEventKind.delivered, m);
       case final PushConflict conflict:
         await _onConflict(m, conflict, run, attempted, conflictRetries);
       case PushRejected(:final code):
         await outbox.park(m.id, code);
         run.parked++;
-        _emit('rejected', m, code);
+        _emit(SyncEventKind.rejected, m, code);
       case PushRetryLater(:final code, :final retryAfter):
-        await outbox.refundAttempt(m.id);
-        final delay = retryAfter ?? retryPolicy.backoff.delayFor(attempts);
-        await outbox.scheduleRetry(m.id, _clock().add(delay), code);
-        run.retries++;
-        _emit('retry_later', m, code);
+        // Does not charge the retry budget, but is counted on its own so the
+        // wait grows and the write is parked if the server never relents.
+        final deferrals = m.deferrals + 1;
+        if (deferrals >= retryPolicy.maxDeferrals) {
+          await outbox.park(m.id, code);
+          run.parked++;
+          _emit(SyncEventKind.deferralLimit, m, code);
+        } else {
+          final backoff = retryPolicy.backoff.delayFor(deferrals);
+          // The server's hint can lengthen the wait, never shorten the
+          // schedule: a hint of one second must not become a one-second poll.
+          final delay = retryAfter != null && retryAfter > backoff
+              ? retryAfter
+              : backoff;
+          await outbox.deferAttempt(m.id, _clock().add(delay), code);
+          run.retries++;
+          _emit(SyncEventKind.retryLater, m, code);
+        }
     }
     return null;
   }
@@ -286,29 +322,29 @@ class SyncEngine implements Syncable {
     switch (classifier.classify(error)) {
       case FailureKind.offline:
         await outbox.refundAttempt(m.id);
-        _emit('offline', m, code);
+        _emit(SyncEventKind.offline, m, code);
         return _Stop.offline;
       case FailureKind.unauthorized:
         await outbox.refundAttempt(m.id);
-        _emit('unauthorized', m, code);
+        _emit(SyncEventKind.unauthorized, m, code);
         return _Stop.unauthorized;
       case FailureKind.transient:
         if (attempts >= retryPolicy.maxAttempts) {
           await outbox.park(m.id, code);
           run.parked++;
-          _emit('retry_limit', m, code);
+          _emit(SyncEventKind.retryLimit, m, code);
         } else {
           final delay =
               classifier.retryAfterOf(error) ??
               retryPolicy.backoff.delayFor(attempts);
           await outbox.scheduleRetry(m.id, _clock().add(delay), code);
           run.retries++;
-          _emit('retry_scheduled', m, code);
+          _emit(SyncEventKind.retryScheduled, m, code);
         }
       case FailureKind.permanent:
         await outbox.park(m.id, code);
         run.parked++;
-        _emit('rejected', m, code);
+        _emit(SyncEventKind.rejected, m, code);
     }
     return null;
   }
@@ -344,13 +380,13 @@ class SyncEngine implements Syncable {
         conflictRetries[m.id] = (conflictRetries[m.id] ?? 0) + 1;
         attempted.remove(m.id);
         run.conflicts++;
-        _emit('conflict_rebased', m);
+        _emit(SyncEventKind.conflictRebased, m);
       case _Settled.done:
         run.conflicts++;
-        _emit('conflict_resolved', m);
+        _emit(SyncEventKind.conflictResolved, m);
       case _Settled.parked:
         run.parked++;
-        _emit('conflict_parked', m, 'CONFLICT');
+        _emit(SyncEventKind.conflictParked, m, 'CONFLICT');
     }
   }
 
@@ -426,13 +462,15 @@ class SyncEngine implements Syncable {
         final cursor = await cursors.cursorOf(collection);
         final PullPage result;
         try {
-          result = await remote.pull(
-            PullRequest(
-              collection: collection,
-              cursor: cursor,
-              limit: pageSize,
-            ),
-          );
+          result = await remote
+              .pull(
+                PullRequest(
+                  collection: collection,
+                  cursor: cursor,
+                  limit: pageSize,
+                ),
+              )
+              .timeout(requestTimeout);
         } on Object catch (error) {
           switch (classifier.classify(error)) {
             case FailureKind.offline:
@@ -442,7 +480,12 @@ class SyncEngine implements Syncable {
             case FailureKind.transient || FailureKind.permanent:
               // Keep what is cached; the collection stays stale.
               run.pullFailures++;
-              _emit('pull_failed', null, classifier.codeOf(error), collection);
+              _emit(
+                SyncEventKind.pullFailed,
+                null,
+                classifier.codeOf(error),
+                collection,
+              );
           }
           break;
         }
@@ -522,7 +565,12 @@ class SyncEngine implements Syncable {
     });
   }
 
-  void _emit(String kind, [Mutation? m, String? code, String? collection]) {
+  void _emit(
+    SyncEventKind kind, [
+    Mutation? m,
+    String? code,
+    String? collection,
+  ]) {
     observer?.call(
       SyncEvent(
         kind,

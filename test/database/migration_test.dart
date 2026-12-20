@@ -2,10 +2,12 @@ import 'package:drift/drift.dart';
 import 'package:drift_dev/api/migrations_native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_sync/offline_sync.dart';
+import 'package:offline_sync/src/database/sync_database.dart';
 
 import '../generated_migrations/sync/generated/schema.dart';
 import '../generated_migrations/sync/generated/schema_v1.dart' as v1;
 import '../generated_migrations/sync/generated/schema_v2.dart' as v2;
+import '../generated_migrations/sync/generated/schema_v3.dart' as v3;
 
 void main() {
   driftRuntimeOptions.dontWarnAboutMultipleDatabases = true;
@@ -13,14 +15,59 @@ void main() {
 
   setUpAll(() => verifier = SchemaVerifier(GeneratedHelper()));
 
-  test('v1 to v2 produces exactly the v2 schema', () async {
+  test('v1 to v3 produces exactly the v3 schema', () async {
     final schema = await verifier.schemaAt(1);
     final db = SyncDatabase(schema.newConnection());
-    await verifier.migrateAndValidate(db, 2);
+    await verifier.migrateAndValidate(db, 3);
     await db.close();
   });
 
-  test('v1 to v2 keeps queued writes and gives them unique keys', () async {
+  test('v2 to v3 produces exactly the v3 schema', () async {
+    final schema = await verifier.schemaAt(2);
+    final db = SyncDatabase(schema.newConnection());
+    await verifier.migrateAndValidate(db, 3);
+    await db.close();
+  });
+
+  test(
+    'v2 to v3 keeps queued writes and starts their deferrals at zero',
+    () async {
+      final createdAt = DateTime.utc(2026, 1, 1).millisecondsSinceEpoch;
+      await verifier.testWithDataIntegrity(
+        oldVersion: 2,
+        newVersion: 3,
+        createOld: v2.DatabaseAtV2.new,
+        createNew: v3.DatabaseAtV3.new,
+        openTestedDatabase: SyncDatabase.new,
+        createItems: (batch, oldDb) {
+          batch.insert(
+            oldDb.outbox,
+            v2.OutboxData(
+              id: 1,
+              collection: 'notes',
+              entityId: 'a',
+              operation: 'update',
+              payload: '{"title":"t"}',
+              attempts: 2,
+              state: 'pending',
+              createdAt: createdAt,
+              idempotencyKey: 'k1',
+              failureCode: 'HTTP_503',
+            ),
+          );
+        },
+        validateItems: (db) async {
+          final row = await db.select(db.outbox).getSingle();
+          expect(row.idempotencyKey, 'k1');
+          expect(row.attempts, 2);
+          expect(row.failureCode, 'HTTP_503');
+          expect(row.deferrals, 0);
+        },
+      );
+    },
+  );
+
+  test('v1 to v3 keeps queued writes and gives them unique keys', () async {
     final createdAt = DateTime.utc(2026, 1, 1).millisecondsSinceEpoch;
     v1.OutboxData oldRow(int id, String entity, String state, int attempts) =>
         v1.OutboxData(
@@ -36,9 +83,9 @@ void main() {
 
     await verifier.testWithDataIntegrity(
       oldVersion: 1,
-      newVersion: 2,
+      newVersion: 3,
       createOld: v1.DatabaseAtV1.new,
-      createNew: v2.DatabaseAtV2.new,
+      createNew: v3.DatabaseAtV3.new,
       openTestedDatabase: SyncDatabase.new,
       createItems: (batch, oldDb) {
         batch.insertAll(oldDb.outbox, [
@@ -81,7 +128,7 @@ void main() {
   test('the idempotency key is unique after the upgrade', () async {
     final schema = await verifier.schemaAt(1);
     final db = SyncDatabase(schema.newConnection());
-    await verifier.migrateAndValidate(db, 2);
+    await verifier.migrateAndValidate(db, 3);
     Future<void> insert(String key) => db
         .into(db.outbox)
         .insert(

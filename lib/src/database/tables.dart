@@ -54,6 +54,13 @@ class Outbox extends Table {
 
   /// JSON of the server's copy at the time of an unresolved conflict.
   TextColumn get conflictSnapshot => text().nullable()();
+
+  // Added in schema 3.
+
+  /// How often the server answered "retry later". Counted apart from
+  /// [attempts] (those answers do not charge the retry budget), so a server
+  /// that never stops saying it can still not keep a write polling forever.
+  IntColumn get deferrals => integer().withDefault(const Constant(0))();
 }
 
 /// The local copy of server entities, read first by the UI.

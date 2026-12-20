@@ -9,6 +9,9 @@ class _FakeSyncable implements Syncable {
   final List<SyncReport> script = [];
   int calls = 0;
 
+  /// The next this many runs throw instead of returning a report.
+  int failures = 0;
+
   @override
   Future<SyncReport> sync({
     Set<String>? collections,
@@ -16,6 +19,10 @@ class _FakeSyncable implements Syncable {
     Duration? budget,
   }) async {
     calls++;
+    if (failures > 0) {
+      failures--;
+      throw StateError('boom');
+    }
     return script.isEmpty
         ? const SyncReport(outcome: SyncOutcome.completed)
         : script.removeAt(0);
@@ -37,6 +44,12 @@ class _Rig {
         max: const Duration(minutes: 2),
         jitterRatio: 0,
       ),
+      failureRetry: Backoff(
+        initial: const Duration(seconds: 5),
+        max: const Duration(minutes: 1),
+        jitterRatio: 0,
+      ),
+      observer: events.add,
       clock: now,
       onRun: (trigger, _) => triggers.add(trigger),
     );
@@ -49,6 +62,7 @@ class _Rig {
       StreamController<AppLifecycleState>.broadcast();
   final StreamController<void> local = StreamController<void>.broadcast();
   final List<SyncTrigger> triggers = [];
+  final List<SyncEvent> events = [];
   late final DateTime Function() now;
   late final SyncCoordinator coordinator;
 
@@ -135,7 +149,7 @@ void main() {
       );
       rig.start();
       expect(rig.engine.calls, 1);
-      rig.elapse(const Duration(seconds: 9));
+      rig.elapse(const Duration(seconds: 8));
       expect(rig.engine.calls, 1);
       rig.elapse(const Duration(seconds: 2));
       expect(rig.triggers, [SyncTrigger.startup, SyncTrigger.wakeUp]);
@@ -203,6 +217,62 @@ void main() {
       rig.coordinator.syncNow();
       async.flushMicrotasks();
       expect(rig.triggers, [SyncTrigger.manual]);
+    });
+  });
+
+  group('a run that throws', () {
+    test('is reported, retried on a growing delay, and then recovers', () {
+      fakeAsync((async) {
+        final rig = _Rig(async);
+        rig.engine.failures = 2;
+        rig.start();
+        expect(rig.engine.calls, 1);
+        expect(rig.events.map((e) => e.kind), [SyncEventKind.runFailed]);
+        expect(rig.events.single.code, 'StateError');
+
+        rig.elapse(const Duration(seconds: 4));
+        expect(rig.engine.calls, 1, reason: 'first retry waits 5 s');
+        rig.elapse(const Duration(seconds: 2));
+        expect(rig.engine.calls, 2);
+        rig.elapse(const Duration(seconds: 8));
+        expect(rig.engine.calls, 2, reason: 'second retry waits 10 s');
+        rig.elapse(const Duration(seconds: 3));
+        expect(rig.engine.calls, 3);
+        expect(rig.events, hasLength(2));
+
+        rig.elapse(const Duration(minutes: 5));
+        expect(rig.engine.calls, 3, reason: 'a clean run stops the retries');
+      });
+    });
+
+    test('syncNow returns a failed report instead of throwing', () {
+      fakeAsync((async) {
+        final rig = _Rig(async, online: false)..start();
+        rig.engine.failures = 1;
+        SyncReport? report;
+        rig.coordinator.syncNow().then((r) => report = r);
+        async.flushMicrotasks();
+        expect(report?.outcome, SyncOutcome.failed);
+      });
+    });
+  });
+
+  test('a skipped run wakes the coordinator at the lease expiry', () {
+    fakeAsync((async) {
+      final rig = _Rig(async);
+      final expiry = rig.async
+          .getClock(DateTime.utc(2026, 1, 1))
+          .now()
+          .add(const Duration(seconds: 40));
+      rig.engine.script.add(
+        SyncReport(outcome: SyncOutcome.skipped, nextWakeAt: expiry),
+      );
+      rig.start();
+      expect(rig.engine.calls, 1);
+      rig.elapse(const Duration(seconds: 39));
+      expect(rig.engine.calls, 1);
+      rig.elapse(const Duration(seconds: 2));
+      expect(rig.triggers, [SyncTrigger.startup, SyncTrigger.wakeUp]);
     });
   });
 

@@ -19,6 +19,14 @@ void main() {
     expect(await h.engine.outbox.all(), hasLength(1));
   });
 
+  test('queued() lists the waiting writes without internal types', () async {
+    await h.notes.create('a', {'title': 'first'});
+    await h.notes.create('b', {'title': 'second'});
+    final queued = await h.store.queued();
+    expect(queued.map((m) => m.entityId), ['a', 'b']);
+    expect(queued.every((m) => m.state == MutationState.pending), isTrue);
+  });
+
   test('update applies a patch over what the user sees', () async {
     await h.notes.create('a', {'title': 'first', 'done': false});
     await h.notes.update('a', {'done': true});

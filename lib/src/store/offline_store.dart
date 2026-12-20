@@ -37,6 +37,10 @@ class OfflineStore {
   /// Writes waiting for delivery.
   Stream<QueueSummary> watchQueue() => _engine.outbox.watchSummary();
 
+  /// The queued writes, in delivery order, including those that need
+  /// attention (see [Mutation.state]).
+  Future<List<Mutation>> queued() => _engine.outbox.all();
+
   Collection collection(String name) => Collection._(this, name);
 
   Future<void> _write(Future<void> Function() body) async {

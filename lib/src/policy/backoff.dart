@@ -43,12 +43,19 @@ class Backoff {
 
 /// How many times a write is tried and how long to wait in between.
 class RetryPolicy {
-  RetryPolicy({this.maxAttempts = 8, Backoff? backoff})
+  RetryPolicy({this.maxAttempts = 8, this.maxDeferrals = 100, Backoff? backoff})
     : backoff = backoff ?? Backoff();
 
   /// After this many failed deliveries a write needs attention instead of
   /// being retried forever. Failures that never reached the server (offline,
   /// signed out) do not count.
   final int maxAttempts;
+
+  /// After this many "retry later" answers (`PushRetryLater`) a write needs
+  /// attention too. They do not cost attempts, so without this cap a server
+  /// that always asks to retry would keep a write polling forever. With the
+  /// default backoff cap (5 minutes) 100 deferrals span about eight hours,
+  /// long enough for a deploy or a migration.
+  final int maxDeferrals;
   final Backoff backoff;
 }

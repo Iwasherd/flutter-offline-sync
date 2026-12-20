@@ -30,6 +30,7 @@ class Harness {
     FakeClock? clock,
     int pageSize = 100,
     SyncRemote? remote,
+    Duration requestTimeout = const Duration(seconds: 30),
   }) : clock = clock ?? FakeClock(),
        server = server ?? InMemoryServer(),
        db = database ?? SyncDatabase(NativeDatabase.memory()) {
@@ -46,6 +47,7 @@ class Harness {
       canSync: canSync,
       observer: observer,
       leaseHolder: leaseHolder,
+      requestTimeout: requestTimeout,
     );
     store = OfflineStore(engine);
     notes = store.collection('notes');

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_sync/offline_sync.dart';
+import 'package:offline_sync/src/engine/lease_store.dart';
 
 import '../support/harness.dart';
 

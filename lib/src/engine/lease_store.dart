@@ -41,6 +41,15 @@ class LeaseStore {
     });
   }
 
+  /// When the current lease runs out, or null if nobody holds one. A caller
+  /// that could not [acquire] it uses this to know when to try again.
+  Future<DateTime?> expiresAt() async {
+    final row = await (_db.select(
+      _db.drainLease,
+    )..where((t) => t.id.equals(_rowId))).getSingleOrNull();
+    return row?.expiresAt;
+  }
+
   /// Extends the lease. False means it was lost (it expired and someone else
   /// took it): the caller must stop delivering.
   Future<bool> renew(String holder, Duration ttl) async {

@@ -37,6 +37,7 @@ class Mutation {
     required this.attempts,
     required this.state,
     required this.createdAt,
+    this.deferrals = 0,
     this.baseVersion,
     this.failureCode,
     this.nextAttemptAt,
@@ -63,6 +64,10 @@ class Mutation {
   /// How many times delivery was started. A mutation with `attempts > 0` may
   /// already have reached the server, so its content is frozen.
   final int attempts;
+
+  /// How many times the server answered "retry later" (see
+  /// `PushRetryLater`). Not part of [attempts].
+  final int deferrals;
   final MutationState state;
 
   /// Stable, payload-free reason for [MutationState.needsAttention].

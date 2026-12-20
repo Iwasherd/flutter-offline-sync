@@ -1,0 +1,9 @@
+# Applied by `pub` for this checkout only; never published and ignored by
+# packages that depend on offline_sync.
+#
+# drift_dev 2.34.0 is the newest release that resolves against the `meta`
+# version pinned by Flutter 3.41. Its migration verifier only compiles against
+# the matching drift, so this package's own build and tests pin it. Apps that
+# depend on offline_sync resolve the latest compatible drift.
+dependency_overrides:
+  drift: 2.34.0

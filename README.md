@@ -26,13 +26,13 @@ await notes.delete(id);
 | Concern | Where |
 |---|---|
 | Local-first reads, optimistic writes | `OfflineStore`, `Collection` |
-| Durable mutation queue, coalescing, ordering | `OutboxStore` |
-| Entity cache with a confirmed base for 3-way merge | `EntityStore` |
+| Durable mutation queue, coalescing, ordering | internal (`OutboxStore`) |
+| Entity cache with a confirmed base for 3-way merge | internal (`EntityStore`) |
 | Push, pull, single-flight, retries | `SyncEngine` |
 | Retry policy, backoff with jitter, failure classification | `RetryPolicy`, `Backoff`, `FailureClassifier` |
 | Idempotency keys, version preconditions | `PushRequest`, `SyncRemote` |
 | Conflict resolution policies | `ConflictResolver` and three built-ins |
-| Cross-isolate drain lease | `LeaseStore` |
+| Cross-isolate drain lease | internal (`LeaseStore`) |
 | Drift schema, versioned migrations, migration tests | `SyncDatabase`, `drift_schemas/` |
 | Connectivity, lifecycle, local-write, backoff-expiry triggers | `SyncCoordinator` |
 | Silent-push / background-task hook | `SilentPushHandler`, `runBackgroundSync` |
@@ -110,16 +110,33 @@ becomes a delete) and gets a new key. Once an attempt started, later edits queue
 behind it instead, because changing the payload under the same key would break
 idempotency.
 
+The freeze has to be decided at the moment of sending, not when the queue was
+read. The engine reads the queue once per pass and delivers one write at a
+time, so a write that waits its turn can still be edited in place by the user
+while an earlier request is on the wire. `OutboxStore.beginAttempt` therefore
+counts the attempt and returns the row *as it is now* in one transaction, and
+the engine builds the request from that row, never from its earlier read. (A
+first version sent the stale copy and then deleted the row that held the newer
+edit; `test/engine/in_flight_edit_test.dart` pins the fix.) A write that was
+cancelled meanwhile comes back as `null` and is skipped.
+
 **Failures are classified, and not all of them cost an attempt.**
 
 | Kind | Examples | Effect |
 |---|---|---|
 | offline | no route, DNS failure | stop the run, attempt refunded, no backoff: connectivity will restart it |
 | unauthorized | 401 | stop the run, attempt refunded, wait for sign-in |
-| transient | timeout, 408/425/429, 5xx | attempt counted, exponential backoff with jitter, honours `Retry-After` |
+| transient | timeout (including the per-request `requestTimeout`), 408/425/429, 5xx | attempt counted, exponential backoff with jitter, honours `Retry-After` |
 | permanent | other 4xx, malformed data | write parked as `needsAttention`, payload kept |
 
 After `maxAttempts` transient failures a write is parked too, never dropped.
+A server that answers `PushRetryLater` ("not ready yet", for example during a
+migration) does not charge the budget either, but it is counted separately on
+the write (`deferrals`): the wait grows exponentially, a server hint can make
+it longer but never shorter than that schedule, and after `maxDeferrals`
+(default 100, about eight hours at the 5-minute cap) the write is parked. An
+unbounded refund would let one misbehaving endpoint be polled at the shortest
+interval forever.
 Days offline cannot exhaust a retry budget because offline failures are
 refunded. Stored failure codes are stable identifiers (`HTTP_503`,
 `VALIDATION_FAILED`), never response bodies, which may contain personal data.
@@ -157,7 +174,11 @@ calls that arrive while a run is active merge into one follow-up run, so a
 burst of triggers costs at most two runs. Across isolates (the app and a
 background task open the same SQLite file) a lease row in the database, taken
 and renewed in a transaction, keeps two engines from draining at once. It
-expires by itself if its holder is killed. A run can also be given a time
+expires by itself if its holder is killed, and a run that finds the lease held
+reports `nextWakeAt` at its expiry, so the coordinator wakes up then instead of
+waiting for some other trigger. Every push and pull is bounded by
+`requestTimeout` (30 s by default); a hung request would otherwise hold the
+lease until it expired. A run can also be given a time
 `budget` and stops between writes, never in the middle of one.
 
 **Triggers decide *when*, the engine decides *what*.** `SyncCoordinator` syncs on
@@ -165,7 +186,10 @@ start, on reconnect, on resume (throttled), after local writes (debounced) and
 when the earliest backoff expires, the timer that actually retries a failed
 write while the app sits idle. Connectivity from the OS is only a hint: if the
 transport says offline while the OS says online (captive portal), the
-coordinator probes again on a growing delay.
+coordinator probes again on a growing delay. If a run throws, the coordinator
+reports `SyncEventKind.runFailed` to its `observer` and retries on a growing
+delay; runs are fired with `unawaited`, so an exception that escaped would
+otherwise stop all syncing until the next external trigger.
 
 **Background sync is an interface.** `SilentPushHandler` is the seam between "the
 OS woke the app" and the engine. The package has no messaging dependency; you
@@ -183,14 +207,15 @@ upload handling and no pruning of old tombstones.
 
 ## Schema and migrations
 
-`SyncDatabase` is at schema version 2. Frozen snapshots live in
+`SyncDatabase` is at schema version 3. Frozen snapshots live in
 `drift_schemas/`; `sync_database.steps.dart` is generated from them and drives
 `stepByStep`. Version 2 added idempotency keys, base versions, backoff and
-conflict snapshots to `outbox`, plus the `drain_lease` table. The migration
+conflict snapshots to `outbox`, plus the `drain_lease` table; version 3 added
+the `deferrals` counter. The migration
 backfills a deterministic `legacy-<id>` key for rows queued under version 1
 before building the unique index, so the index never sees duplicates.
-`test/database/migration_test.dart` upgrades a populated v1 database and checks
-the data, the keys and the schema.
+`test/database/migration_test.dart` upgrades populated v1 and v2 databases and
+checks the data, the keys and the schema.
 
 ## Run it
 
@@ -220,8 +245,10 @@ exactly. They cover: coalescing and the "frozen after an attempt" rule, a lost
 response replayed under the same key, backoff schedule and `Retry-After`,
 attempts that must not be charged, conflict policies end to end, pagination and
 cursors, single-flight coalescing, the cross-engine lease (including takeover
-after expiry), time budgets, the coordinator's triggers under `fake_async`, and
-the v1 to v2 migration with data.
+after expiry), edits made while a push is in flight, a process killed mid-sync
+on a file-backed database, bounded "retry later", request timeouts, time
+budgets, the coordinator's triggers and failure handling under `fake_async`, and
+the migrations with data.
 
 ## Developing
 
@@ -236,8 +263,10 @@ To add a schema version, bump `schemaVersion`, then run
 `dart run drift_dev make-migrations` and fill in the new `fromNToN+1` step.
 With Flutter 3.41 the SDK pins `meta`, which caps `drift_dev` at 2.34.0, and
 its migration verifier only compiles against the matching `drift`. That is why
-`pubspec.yaml` overrides `drift` to 2.34.0 for this package's own build and
-tests; apps depending on `offline_sync` resolve the latest compatible `drift`.
+`pubspec_overrides.yaml` (checked in, applied by `pub` to this checkout only)
+pins `drift` to 2.34.0 for this package's own build and tests; the library's
+`pubspec.yaml` stays clean, and apps depending on `offline_sync` resolve the
+latest compatible `drift`.
 
 ## Using it in an app
 

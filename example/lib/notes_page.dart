@@ -68,7 +68,7 @@ class _NotesPageState extends State<NotesPage> {
       appBar: AppBar(
         title: const Text('Notes'),
         actions: [
-          _StatusChip(engine: engine),
+          _StatusChip(sync: widget.sync),
           PopupMenuButton<String>(
             onSelected: (value) => switch (value) {
               'sync' => widget.sync.coordinator.syncNow(),
@@ -156,9 +156,11 @@ class _NotesPageState extends State<NotesPage> {
 }
 
 class _StatusChip extends StatelessWidget {
-  const _StatusChip({required this.engine});
+  const _StatusChip({required this.sync});
 
-  final SyncEngine engine;
+  final OfflineSync sync;
+
+  SyncEngine get engine => sync.engine;
 
   @override
   Widget build(BuildContext context) {
@@ -166,7 +168,7 @@ class _StatusChip extends StatelessWidget {
       valueListenable: engine.phase,
       builder: (context, phase, _) {
         return StreamBuilder<QueueSummary>(
-          stream: engine.outbox.watchSummary(),
+          stream: sync.store.watchQueue(),
           builder: (context, snapshot) {
             final pending = snapshot.data?.pending ?? 0;
             final label = switch (phase) {
@@ -201,7 +203,7 @@ class _AttentionSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<List<Mutation>>(
-      future: engine.outbox.all(),
+      future: sync.store.queued(),
       builder: (context, snapshot) {
         final parked = (snapshot.data ?? const <Mutation>[])
             .where((m) => m.state == MutationState.needsAttention)

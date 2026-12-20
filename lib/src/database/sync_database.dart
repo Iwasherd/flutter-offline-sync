@@ -21,16 +21,19 @@ class SyncDatabase extends _$SyncDatabase {
   /// 1. Outbox, entity cache, cursors.
   /// 2. Outbox gains idempotency keys, a base version, retry backoff and the
   ///    conflict snapshot; the drain lease table is added.
+  /// 3. Outbox gains the "retry later" counter (`deferrals`).
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (m) => m.createAll(),
-    onUpgrade: stepByStep(from1To2: _from1To2),
-    beforeOpen: (details) async {
-      await customStatement('PRAGMA foreign_keys = ON');
-    },
+    onUpgrade: stepByStep(
+      from1To2: _from1To2,
+      from2To3: (m, schema) async {
+        await m.addColumn(schema.outbox, schema.outbox.deferrals);
+      },
+    ),
   );
 
   /// Writes queued by version 1 have no idempotency key. They get a

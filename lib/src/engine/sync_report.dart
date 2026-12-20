@@ -19,6 +19,10 @@ enum SyncOutcome {
 
   /// Another run holds the lease, or syncing is not allowed right now.
   skipped,
+
+  /// The run threw. Only the coordinator reports this; it also schedules a
+  /// retry.
+  failed,
 }
 
 /// What a sync run did.
@@ -87,18 +91,63 @@ class SyncReport {
 /// What the engine is doing right now, for a status indicator.
 enum SyncPhase { idle, syncing, offline, authRequired }
 
+/// What a [SyncEvent] reports.
+enum SyncEventKind {
+  /// A write was acknowledged by the server.
+  delivered,
+
+  /// The server refused a write for good; it needs attention.
+  rejected,
+
+  /// A write failed transiently and was put on a backoff.
+  retryScheduled,
+
+  /// The server asked to retry a write later.
+  retryLater,
+
+  /// A write used up its retry budget (attempts) and needs attention.
+  retryLimit,
+
+  /// A write was asked to retry later too often and needs attention.
+  deferralLimit,
+
+  /// The transport could not reach the server; the run stopped.
+  offline,
+
+  /// The server refused the session; the run stopped.
+  unauthorized,
+
+  /// A conflict was resolved by dropping the local write.
+  conflictResolved,
+
+  /// A conflict was resolved by replaying the write over the server's copy.
+  conflictRebased,
+
+  /// A conflict was left for a human.
+  conflictParked,
+
+  /// A pull page failed; the collection stays stale.
+  pullFailed,
+
+  /// A run did not start (for example, another engine holds the lease).
+  skipped,
+
+  /// A run threw. Reported by the coordinator, which then schedules a retry.
+  runFailed,
+}
+
 /// A diagnostic event. Carries ids and stable codes, never payloads.
 @immutable
 class SyncEvent {
   const SyncEvent(this.kind, {this.collection, this.entityId, this.code});
 
-  final String kind;
+  final SyncEventKind kind;
   final String? collection;
   final String? entityId;
   final String? code;
 
   @override
-  String toString() => 'SyncEvent($kind $collection/$entityId $code)';
+  String toString() => 'SyncEvent(${kind.name} $collection/$entityId $code)';
 }
 
 /// Receives [SyncEvent]s. Wire it to logging or analytics.
