@@ -1,13 +1,10 @@
 name: offline_sync
 description: An offline-first sync engine for Flutter, built on Drift. Local-first reads, a durable mutation queue with retries, idempotency keys and conflict handling.
 version: 0.2.0
-repository: https://github.com/OWNER/flutter-offline-sync
-issue_tracker: https://github.com/OWNER/flutter-offline-sync/issues
-# Kept private on purpose: pub.dev refuses a package without a license, and the
-# license is still undecided (see LICENSE.TODO). Remove this line, fill in the
-# `repository` placeholders above and run `dart pub publish --dry-run` once it
-# is. The dependency overrides live in pubspec_overrides.yaml, which is not
-# published.
+repository: https://github.com/Iwasherd/flutter-offline-sync
+issue_tracker: https://github.com/Iwasherd/flutter-offline-sync/issues
+# Not published on pub.dev yet: use it as a git dependency. The dependency
+# overrides live in pubspec_overrides.yaml, which is not published.
 publish_to: none
 
 environment:

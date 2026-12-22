@@ -282,4 +282,4 @@ latest compatible `drift`.
 
 ## License
 
-See `LICENSE.TODO`.
+MIT. See [LICENSE](LICENSE).
